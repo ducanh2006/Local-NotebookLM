@@ -2,33 +2,33 @@ from ast import Tuple
 
 
 base_config: Tuple = {
-    "Co-Host-Speaker-Voice": "af_sky+af_bella",
-    "Host-Speaker-Voice": "af_alloy",
+    "Co-Host-Speaker-Voice": "",
+    "Host-Speaker-Voice": "",
 
     "Small-Text-Model": {
         "provider": {
-            "name": "lmstudio",
-            "key": "not-needed"
+            "name": "",
+            "key": ""
         },
-        "model": "llama-3.2-3b-instruct"
+        "model": ""
     },
 
     "Big-Text-Model": {
         "provider": {
-            "name": "lmstudio",
-            "key": "not-needed"
+            "name": "",
+            "key": ""
         },
-        "model": "llama-3.2-3b-instruct"
+        "model": ""
     },
 
     "Text-To-Speech-Model": {
         "provider": {
-            "name": "custom",
-            "endpoint": "http://localhost:8880/v1",
-            "key": "not-needed"
+            "name": "",
+            "endpoint": "",
+            "key": ""
         },
-        "model": "kokoro",
-        "audio_format": "wav"
+        "model": "",
+        "audio_format": ""
     },
 
     "Step1": {
