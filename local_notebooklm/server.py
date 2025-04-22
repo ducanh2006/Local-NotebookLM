@@ -295,7 +295,5 @@ async def root():
     }
 
 if __name__ == "__main__":
-    import os
-    if os.environ.get("MODE") == "api":
-        import uvicorn
-        uvicorn.run(app, host="0.0.0.0", port=8000)
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8000)
