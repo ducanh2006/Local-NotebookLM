@@ -27,3 +27,5 @@ gradio
 
 *output/*
 *.output/*
+
+models/*
