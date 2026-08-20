@@ -1,0 +1,17 @@
+LICENSE
+MANIFEST.in
+README.md
+pyproject.toml
+requirements.txt
+setup.py
+local_notebooklm/__init__.py
+local_notebooklm/make_audio.py
+local_notebooklm/processor.py
+local_notebooklm/server.py
+local_notebooklm/version.py
+local_notebooklm/web_ui.py
+local_notebooklm.egg-info/PKG-INFO
+local_notebooklm.egg-info/SOURCES.txt
+local_notebooklm.egg-info/dependency_links.txt
+local_notebooklm.egg-info/requires.txt
+local_notebooklm.egg-info/top_level.txt
