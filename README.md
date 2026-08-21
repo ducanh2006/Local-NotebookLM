@@ -1,386 +1,151 @@
-# Local-NotebookLM
+# Local-NotebookLM: Agentic Document RAG
 
 ![logo](logo.jpeg)
 
-NEW! A stand-alone app has been released [link](https://github.com/Goekdeniz-Guelmez/Local-Notebook-LM-App).
-
-A local AI-powered tool that converts PDF documents into engaging audio—such as podcasts or custom audio content—using local LLMs and TTS models.
-
-## Features
-
-- PDF text extraction and processing
-- Customizable audio generation (podcasts, summaries, interviews, and more) with different styles and lengths
-- Support for various LLM providers (OpenAI, Groq, LMStudio, Ollama, Azure)
-- Text-to-Speech conversion with voice selection
-- Flexible pipeline with many options for content, style, and voices
-- Programmatic API for integration in other projects
-- FastAPI server for web-based access
-- Example podcast included for demonstration
-
-#### Here are quick examples, can you guess what paper they're talking about?
-
-<audio controls>
-    <source src="https://raw.githubusercontent.com/Goekdeniz-Guelmez/Local-NotebookLM/main/examples/podcast_example_casual.wav" type="audio/wav">
-    Your browser does not support the audio element. You can manually listen/download here: <a href="https://raw.githubusercontent.com/Goekdeniz-Guelmez/Local-NotebookLM/main/examples/podcast_example_casual.wav">Casual example</a>.
-</audio>
-
-<audio controls>
-    <source src="https://raw.githubusercontent.com/Goekdeniz-Guelmez/Local-NotebookLM/main/examples/podcast_example_genz.wav" type="audio/wav">
-    Your browser does not support the audio element. You can manually listen/download here: <a href="https://raw.githubusercontent.com/Goekdeniz-Guelmez/Local-NotebookLM/main/examples/podcast_example_genz.wav">Gen-Z example</a>.
-</audio>
-
-If your browser still blocks embedded playback on GitHub, use direct links:
-- [Casual example (.wav)](https://raw.githubusercontent.com/Goekdeniz-Guelmez/Local-NotebookLM/main/examples/podcast_example_casual.wav)
-- [Gen-Z example (.wav)](https://raw.githubusercontent.com/Goekdeniz-Guelmez/Local-NotebookLM/main/examples/podcast_example_genz.wav)
-
-## Prerequisites
-
-- Python 3.9+
-- Local LLM server (optional, for local inference)
-- Local TTS server (optional, for local audio generation)
-- At least 8GB RAM (32GB+ recommended for local models)
-- 10GB+ free disk space
-
-## Installation
-
-### From PyPI
-
-```bash
-pip install local-notebooklm
-```
-
-### From source
-
-1. Clone the repository:
-
-```bash
-git clone https://github.com/Goekdeniz-Guelmez/Local-NotebookLM.git
-cd Local-NotebookLM
-```
-
-2. Create and activate a virtual environment (conda works too):
-
-```bash
-python -m venv venv
-source venv/bin/activate  # On Windows, use: venv\Scripts\activate
-```
-
-3. Install the required packages:
-
-```bash
-pip install -r requirements.txt
-```
-
-## Running with Docker
-
-You can run Local-NotebookLM using Docker for both the Web UI and API modes.
-
-### Prerequisites
-
-- Docker installed on your system
-
-### Steps
-
-1. **Build the Docker image:**
-
-    ```bash
-    docker build -t local-notebooklm-ui .
-    ```
-
-2. **Run the Gradio Web UI:**
-
-    ```bash
-    docker run -p 7860:7860 local-notebooklm-ui
-    ```
-    The Web UI will be available at [http://localhost:7860](http://localhost:7860).
-
-3. **Run the FastAPI API server:**
-
-    ```bash
-    docker run -e APP_MODE=api -p 8000:8000 local-notebooklm-ui
-    ```
-    The API server will be available at [http://localhost:8000](http://localhost:8000).
-
-## Optional pre requisites
-
-### Local TTS server
-- Follow one installation type (docker, docker-compose, uv) at https://github.com/remsky/Kokoro-FastAPI
-- Test in your browser that http://localhost:8880/v1 return the json: {"detail":"Not Found"}
-  
-## Example Output
-
-The repository includes an example podcast in `examples/podcast.wav` to demonstrate the quality and format of the output. The models used are: gpt4o and Mini with tts-hs on Azure. You can listen to this example to get a sense of what Local-NotebookLM can produce before running it on your own PDFs.
-
-
-## Usage
-
-### Command Line Interface
-
-Run the script with the following command:
-
-```bash
-python -m local_notebooklm.make_audio --pdf PATH_TO_PDF [options]
-```
-
-#### Available Options
-
-| Option | Description | Default |
-|--------|-------------|---------|
-| `--pdf` | Path to the PDF file (required) | - |
-| `--output_dir` | Directory to store output files | ./output |
-| `--llm_model` | Ollama LLM model name | gemini-3-flash-preview:cloud |
-| `--language` | Language for the audio output | english |
-| `--format_type` | Output format type (summary, podcast, article, interview, panel-discussion, debate, narration, storytelling, explainer, lecture, tutorial, q-and-a, news-report, executive-brief, meeting, analysis) | podcast |
-| `--style` | Content style (normal, casual, formal, technical, academic, friendly, gen-z, funny) | normal |
-| `--length` | Content length (short, medium, long, very-long) | medium |
-| `--is-vlm` | Enable vision mode so extracted PDF images are also sent to the LLM | False |
-| `--num_speakers` | Number of speakers in audio (1, 2, 3, 4, 5) | 2 (for podcast/interview) |
-| `--custom_preferences` | Additional focus preferences or instructions | None |
-
-#### Format Types
-
-Local-NotebookLM supports both single-speaker and multi-speaker formats:
-
-**Single-Speaker Formats:**
-- summary
-- narration
-- storytelling
-- explainer
-- lecture
-- tutorial
-- news-report
-- executive-brief
-- analysis
-
-**Two-Speaker Formats:**
-- podcast
-- interview
-- panel-discussion
-- debate
-- q-and-a
-- meeting
-
-**Multi-Speaker Formats:**
-- panel-discussion (3, 4, or 5 speakers)
-- debate (3, 4, or 5 speakers)
-
-#### Example Commands
-
-Basic usage:
-```bash
-python -m local_notebooklm.make_audio --pdf documents/research_paper.pdf
-```
-
-Customized podcast:
-```bash
-python -m local_notebooklm.make_audio --pdf documents/research_paper.pdf --format_type podcast --length long --style casual
-```
-
-With custom preferences:
-```bash
-python -m local_notebooklm.make_audio --pdf documents/research_paper.pdf --custom_preferences "Focus on practical applications and real-world examples"
-```
-
-Specify number of speakers:
-```bash
-python -m local_notebooklm.make_audio --pdf documents/research_paper.pdf --format_type panel-discussion --num_speakers 3
-```
-
-Enable multimodal transcript generation (text + PDF images):
-```bash
-python -m local_notebooklm.make_audio --pdf documents/research_paper.pdf --is-vlm
-```
-
-### Programmatic API
-
-You can also use Local-NotebookLM programmatically in your Python code:
-
-```python
-from local_notebooklm.processor import generate_audio
-
-generate_audio(
-    pdf_path="documents/research_paper.pdf",
-    output_dir="./test_output",
-    llm_model="qwen3:30b-a3b-instruct-2507-q4_K_M",
-    language="english",
-    format_type="interview",
-    style="professional",
-    length="long",
-    num_speakers=2,
-    custom_preferences="Focus on the key technical aspects"
-)
-```
-
-### Gradio Web UI
-
-Local-NotebookLM now includes a user-friendly Gradio web interface that makes it easy to use the tool without command line knowledge:
-
-```bash
-python -m local_notebooklm.web_ui
-```
-
-By default, the web UI runs locally on http://localhost:7860. You can access it from your browser.
-
-#### Web UI Screenshots
-
-![Web UI Main Screen](examples/Gradio-WebUI.png)
-*The main interface of the Local-NotebookLM web UI*
-
-#### Web UI Options
-
-| Option | Description | Default |
-|--------|-------------|---------|
-| `--share` | Make the UI accessible over the network | False |
-| `--port` | Specify a custom port | 7860 |
-
-#### Example Commands
-
-Basic local usage:
-```bash
-python -m local_notebooklm.web_ui
-```
-
-Share with others on your network:
-```bash
-python -m local_notebooklm.web_ui --share
-```
-
-Use a custom port:
-```bash
-python -m local_notebooklm.web_ui --port 8080
-```
-
-The web interface provides all the same options as the command line tool in an intuitive UI, making it easier for non-technical users to generate audio content from PDFs.
-
-### FastAPI Server
-
-Start the FastAPI server to access the functionality via a web API:
-
-```bash
- python -m local_notebooklm.server
-```
-
-By default, the server runs on http://localhost:8000. You can access the API documentation at http://localhost:8000/docs.
-
-## Pipeline Steps
-
-1. **PDF Extraction**
-   - Extracts and cleans text from the provided PDF.
-2. **Transcript Generation**
-   - Generates a transcript or script based on the extracted content and user options.
-3. **Audio Generation**
-   - Converts the optimized transcript to audio using the specified TTS model and outputs the final audio file.
-
-### Pipeline Diagram
-
-```mermaid
-flowchart TD
-    subgraph "Main Controller"
-        generate_audio["generate_audio()"]
-    end
-
-    subgraph "Pipeline Steps"
-        extractPDF["PDF Extraction"]
-        transcript["Transcript Generation"]
-        ttsOpt["TTS Optimization"]
-        audioGen["Audio Generation"]
-    end
-
-    generate_audio --> extractPDF
-    extractPDF --> transcript
-    transcript --> ttsOpt
-    ttsOpt --> audioGen
-    audioGen --> outputFile["Audio File"]
-```
-
-## Multiple Language Support
-
-Local-NotebookLM now supports multiple languages. You can specify the language when using the programmatic API or through the command line.
-
-**Important Note:** When using a non-English language, ensure that both your selected LLM and TTS models support the desired language. Language support varies significantly between different models and providers. For optimal results, verify that your chosen models have strong capabilities in your target language before processing.
-
-
-## Output Files
-
-The pipeline generates the following files:
-
-- `segments/podcast_segment_*.wav`: Individual audio segments
-- `podcast.wav`: Final concatenated podcast audio file
-
-## Troubleshooting
-
-### Common Issues
-
-1. **PDF Extraction Fails**
-   - Try a different PDF file
-   - Check if the PDF is password-protected
-   - Ensure the PDF contains extractable text (not just images)
-
-3. **LLM Call Fails**
-   - Ensure the LLM model exists
-
-4. **API Connection Errors**
-   - Verify your API keys are correct
-   - Check your internet connection
-   - Ensure the API endpoints are accessible
-
-5. **Out of Memory Errors**
-   - Reduce the chunk size in the configuration
-   - Use a smaller model
-   - Close other memory-intensive applications
-
-6. **Audio Quality Issues**
-   - Try different TTS voices
-   - Adjust the sample rate in the configuration
-   - Check if the TTS server is running correctly
-
-### Getting Help
-
-If you encounter issues not covered here, please:
-1. Check the logs for detailed error messages
-2. Open an issue on the GitHub repository with details about your problem
-3. Include the error message and steps to reproduce the issue
-
-## Requirements
-
-- Python 3.9+
-- PyPDF2
-- tqdm
-- numpy
-- soundfile
-- requests
-- pathlib
-- fastapi
-- uvicorn
-
-Full requirements are listed in `requirements.txt`.
-
-## Acknowledgments
-
-- This project uses various open-source libraries and models
-- Special thanks to the developers of LLaMA, OpenAI, and other AI models that make this possible
-
-Best
-Gökdeniz Gülmez
+A production-grade, 100% offline **Agentic Retrieval-Augmented Generation (RAG)** system powered by local LLMs (`Qwen3.8-2B-Q8_0.gguf` via `llama.cpp` / CUDA GPU acceleration), multi-format document ingestion, intelligent hierarchical chunking, vector indexing, multi-step iterative retrieval, self-reflection/grading, and grounded source citations.
 
 ---
 
-![Alt](https://repobeats.axiom.co/api/embed/28af9fd2bc35cdc4974f5766dd60c1fa9323a4a2.svg "Repobeats analytics image")
+## 🚀 Key Features
+
+- **Agentic Decision Architecture:**
+  - **Query Router:** Classifies user intent into direct answering, single-hop lookup, multi-hop decomposition, or summarization.
+  - **Query Decomposition & Rewriting:** Breaks complex queries into discrete sub-queries for comprehensive multi-aspect retrieval.
+  - **Document Grading & Self-Correction:** Reflects on retrieved chunk relevance before generation and triggers re-retrieval if context is insufficient.
+  - **Grounded Generation & Source Citations:** Generates answers strictly grounded in document context with exact file and page citations (`[Source: paper.pdf, Page 3]`).
+  - **Deep Chain-of-Thought (CoT):** Captures `<think>...</think>` reasoning trajectories and displays step-by-step agent decisions.
+- **Offline & Private:** Runs entirely on local hardware with zero external API calls or telemetry.
+- **Hardware Acceleration:** CUDA layer offloading optimized for NVIDIA GPUs (e.g. RTX 4060 8GB GDDR6, Intel i7-13700HX).
+- **Multi-Format Document Ingestion:** Supports PDF (`.pdf`), Markdown (`.md`), Plain Text (`.txt`), and Word Documents (`.docx`).
+- **Interactive Gradio Web UI:** Document management library, real-time chat interface, and transparent Agent Reasoning & Citation inspectors.
+- **FastAPI REST API:** Full programmatic endpoints for document indexing, deletion, and agentic queries.
 
 ---
 
-## Citing Local-NotebookLM
+## 🛠️ Architecture Overview
 
-The Local-NotebookLM software suite was developed by Gökdeniz Gülmez. If you find Local-NotebookLM useful in your research and wish to cite it, please use the following
-BibTex entry:
-
-```text
-@software{
-  Local-NotebookLM,
-  author = {Gökdeniz Gülmez},
-  title = {{Local-NotebookLM}: A Local-NotebookLM to convert PDFs into Audio.},
-  url = {https://github.com/Goekdeniz-Guelmez/Local-NotebookLM},
-  version = {0.1.5},
-  year = {2025},
-}
 ```
+User Query
+    │
+    ▼
+┌──────────────────────┐
+│     Query Router     │ ──(Direct / Chit-Chat)──► Direct LLM Response
+└──────────┬───────────┘
+           │ (Document RAG / Multi-Hop)
+           ▼
+┌──────────────────────────────┐
+│ Query Decomposition/Rewriter │
+└──────────┬───────────────────┘
+           │ Sub-queries
+           ▼
+┌──────────────────────────────┐
+│  Hybrid Vector Store Search  │ ◄─── Document Chunks Index
+└──────────┬───────────────────┘
+           │ Candidate Chunks
+           ▼
+┌──────────────────────────────┐
+│ Document Grader & Reflection │ ──(Insufficient Context)──► Query Reformulation Loop
+└──────────┬───────────────────┘
+           │ Graded Context
+           ▼
+┌──────────────────────────────┐
+│ Grounded Generator & Citation│
+└──────────┬───────────────────┘
+           │
+           ▼
+Final Answer + Inline Citations + Agent Reasoning Trace
+```
+
+---
+
+## 💻 Hardware Requirements
+
+- **Processor:** Modern multi-core CPU (e.g., Intel Core i7 / AMD Ryzen)
+- **RAM:** 16 GB DDR4/DDR5 recommended
+- **GPU (Recommended):** NVIDIA GPU with 6GB+ VRAM (RTX 4060 8GB offloads all model layers into VRAM)
+- **Storage:** ~5 GB free NVMe disk space
+
+---
+
+## 📦 Installation
+
+1. **Clone the repository:**
+   ```bash
+   git clone https://github.com/Goekdeniz-Guelmez/Local-NotebookLM.git
+   cd Local-NotebookLM
+   ```
+
+2. **Create and activate a virtual environment:**
+   ```bash
+   python -m venv venv
+   # On Windows:
+   venv\Scripts\activate
+   # On Linux / macOS:
+   source venv/bin/activate
+   ```
+
+3. **Install dependencies:**
+   ```bash
+   pip install -r requirements.txt
+   ```
+
+4. **Ensure the GGUF model is placed in `models/`:**
+   ```
+   models/Qwen3.8-2B-Q8_0.gguf
+   ```
+
+---
+
+## 🖥️ Running the Application
+
+### 1. Launch Interactive Gradio Web UI
+```bash
+python -m local_notebooklm.web_ui --port 7860
+```
+Open your browser at `http://localhost:7860`.
+
+### 2. Launch FastAPI REST Server
+```bash
+uvicorn local_notebooklm.server:app --host 0.0.0.0 --port 8000 --reload
+```
+API documentation available at `http://localhost:8000/docs`.
+
+### 3. Running with Docker
+```bash
+# Build Docker image
+docker build -t local-agentic-rag .
+
+# Run Gradio UI
+docker run -p 7860:7860 local-agentic-rag
+
+# Run FastAPI Server
+docker run -e APP_MODE=api -p 8000:8000 local-agentic-rag
+```
+
+---
+
+## 📡 REST API Endpoints
+
+| Method | Endpoint | Description |
+| :--- | :--- | :--- |
+| `GET` | `/health` | Hardware and index health status |
+| `POST` | `/api/documents/upload` | Upload and index PDF, TXT, MD, DOCX |
+| `GET` | `/api/documents` | List all indexed documents |
+| `DELETE`| `/api/documents/{doc_id}`| Delete document and remove from vector store |
+| `POST` | `/api/query` | Execute Agentic RAG query with reasoning trace |
+| `POST` | `/api/chat` | Multi-turn conversational chat turn |
+| `POST` | `/api/vector_store/clear`| Clear all indexed documents |
+
+---
+
+## 🧪 Running Tests
+
+```bash
+pytest tests/ -v
+```
+
+---
+
+## 📄 License
+
+Apache-2.0 License.

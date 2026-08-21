@@ -1,31 +1,30 @@
 __pycache__/
+*.pyc
 .cache/
+.pytest_cache/
 
-.config.json
-config.json
-
-.examples/test_output
-examples/test_output
-
-.test*
-test*
-
-.venv
-venv
-
-.conda
-conda
-
-local_notebooklm/web_ui/output
-.local_notebooklm/web_ui/output
-
-.gradio
-gradio
-
-.DS_Store
-*.vscode/*
-
+# Local data & storage
+data/
+output/
 *output/*
 *.output/*
 
-models/*
+# Virtual environments
+.venv/
+venv/
+.conda/
+conda/
+
+# Build and package artifacts
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# IDE and OS files
+.DS_Store
+.vscode/
+.idea/
+
+# Models directory
+models/
