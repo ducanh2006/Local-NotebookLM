@@ -226,7 +226,7 @@ class VectorStore:
             return []
 
         k = top_k if top_k is not None else config.top_k
-        min_threshold = min_score if min_score is not None else config.min_relevance_score
+        min_threshold = min_score if min_score is not None else 0.0
 
         # 1. Dense cosine similarity
         query_vec = self.embedding_engine.embed_query(query)

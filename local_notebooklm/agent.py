@@ -270,6 +270,17 @@ Respond strictly in valid JSON format:
                     }
                 )
 
+        # Graceful fallback: If no chunks met strict threshold but candidate chunks exist (>0)
+        if not graded_chunks and chunks:
+            top_candidates = [c for c in chunks if c.score > 0.0]
+            if top_candidates:
+                top_candidates.sort(key=lambda c: c.score, reverse=True)
+                best_chunk = top_candidates[0]
+                graded_chunks.append(best_chunk)
+                all_thoughts.append(
+                    f"Selected top candidate chunk ({best_chunk.chunk_id}, score={best_chunk.score:.3f}) for context."
+                )
+
         return graded_chunks, evaluations, "\n".join(all_thoughts)
 
     def generate_grounded_answer(

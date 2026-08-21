@@ -285,6 +285,12 @@ def build_gradio_ui() -> gr.Blocks:
                     )
 
         # Event Bindings
+        file_uploader.upload(
+            fn=handle_document_upload,
+            inputs=[file_uploader],
+            outputs=[upload_status, docs_table],
+        )
+
         upload_btn.click(
             fn=handle_document_upload,
             inputs=[file_uploader],

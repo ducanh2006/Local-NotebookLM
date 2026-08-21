@@ -71,7 +71,7 @@ class SystemConfig(BaseModel):
         description="Number of top chunks to retrieve per query.",
     )
     min_relevance_score: float = Field(
-        default=0.3,
+        default=0.15,
         description="Minimum cosine relevance threshold for document grading.",
     )
     max_subqueries: int = Field(
