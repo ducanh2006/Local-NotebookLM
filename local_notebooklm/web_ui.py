@@ -1,120 +1,308 @@
-import os
-import gradio as gr
+"""Interactive Gradio Web UI for Local Agentic Document RAG."""
+
+from __future__ import annotations
+
 import argparse
-from local_notebooklm.processor import generate_audio
+import logging
+from pathlib import Path
+from typing import Any, Optional
+import gradio as gr
+import pandas as pd
+
+from local_notebooklm.agent import AgenticRAGPipeline, Citation, ReasoningStep
+from local_notebooklm.chunking import RecursiveChunker
+from local_notebooklm.config import config
+from local_notebooklm.document_loader import DocumentLoader
+from local_notebooklm.vector_store import VectorStore
+
+logger = logging.getLogger("local_notebooklm.web_ui")
+
+# Global instances
+vector_store = VectorStore.get_instance()
+chunker = RecursiveChunker()
+rag_pipeline = AgenticRAGPipeline(vector_store=vector_store)
 
 
-def process_audio(pdf_file, format_type, length, style, language, num_speakers, custom_preferences, output_dir):
-    if pdf_file is None:
-        return "Please upload a PDF file first.", None
-    
-    if not output_dir:
-        output_dir = "./local_notebooklm/web_ui/output"
-    
-    try:
-        os.makedirs(output_dir, exist_ok=True)
-        print(f"Created output directory: {output_dir}")
-    except Exception as e:
-        return f"Failed to create output directory: {str(e)}", None
-    
-    try:
-        if hasattr(pdf_file, 'name'):
-            pdf_path = pdf_file.name
-        else:
-            pdf_path = pdf_file
+def format_citations_markdown(citations: list[Citation]) -> str:
+    """Format citation objects into clean markdown with clickable cards."""
+    if not citations:
+        return "*No document sources were cited for this query.*"
 
-        if num_speakers is not None:
-            num_speakers = int(num_speakers)
-            if num_speakers < 1:
-                return "Number of speakers must be at least 1.", None
-        
-        print(f"Processing with output_dir: {output_dir}")
-        
-        audio_path = generate_audio(
-            pdf_path=pdf_path,
-            output_dir=output_dir,
-            language=language,
-            format_type=format_type,
-            style=style,
-            length=length,
-            num_speakers=num_speakers,
-            custom_preferences=custom_preferences if custom_preferences else None
+    md = "### 📚 Grounded Document Citations\n\n"
+    for i, cite in enumerate(citations, start=1):
+        page_str = f" | **Page:** {cite.page_number}" if cite.page_number else ""
+        section_str = (
+            f" | **Section:** {cite.section_title}" if cite.section_title else ""
         )
-        
-        if audio_path and os.path.exists(audio_path):
-            return "Audio Generated Successfully!", audio_path
-        else:
-            return "Failed to generate audio.", None
-    
-    except Exception as e:
-        import traceback
-        error_details = traceback.format_exc()
-        return f"An error occurred: {str(e)}\n\nDetails:\n{error_details}", None
+        md += (
+            f"> **[{i}] {cite.filename}**{page_str}{section_str}  \n"
+            f"> *Relevance Score:* `{cite.relevance_score:.2f}`  \n"
+            f"> *Excerpt:* \"{cite.excerpt.strip()}\"\n\n"
+        )
+    return md
 
-def create_gradio_ui():
-    format_options = [
-        "podcast", "narration", "interview", "panel-discussion", "summary", "article",
-        "lecture", "q-and-a", "tutorial", "debate", "meeting", "analysis"
+
+def format_reasoning_trace(
+    steps: list[ReasoningStep],
+    cot_thinking: str,
+) -> str:
+    """Format step-by-step agentic reasoning trace for UI inspection."""
+    md = "### 🧠 Agentic Reasoning & Decision Trace\n\n"
+
+    for step in steps:
+        md += f"#### 🔹 {step.stage}\n"
+        for key, val in step.details.items():
+            if isinstance(val, list):
+                if val and isinstance(val[0], dict):
+                    md += f"- **{key.replace('_', ' ').title()}:**\n"
+                    for item in val:
+                        fname = item.get("filename", "")
+                        pg = f" (p.{item.get('page_number')})" if item.get("page_number") else ""
+                        score = item.get("score", "")
+                        rel = "✅ Relevant" if item.get("relevant") else "❌ Filtered out"
+                        md += f"  - `{fname}{pg}`: {rel} [Score: {score}]\n"
+                else:
+                    md += f"- **{key.replace('_', ' ').title()}:** {', '.join(str(v) for v in val)}\n"
+            else:
+                md += f"- **{key.replace('_', ' ').title()}:** `{val}`\n"
+
+        if step.thought:
+            md += f"\n> **Internal Thought:**  \n> *{step.thought.strip()}*\n"
+        md += "\n"
+
+    if cot_thinking:
+        md += f"#### 💭 Deep Chain-of-Thought Reasoning\n```text\n{cot_thinking.strip()}\n```\n"
+
+    return md
+
+
+def get_documents_dataframe() -> pd.DataFrame:
+    """Return indexed documents formatted as a pandas DataFrame."""
+    docs = vector_store.list_documents()
+    if not docs:
+        return pd.DataFrame(
+            columns=["Doc ID", "Filename", "Total Chunks", "Pages Indexed"]
+        )
+
+    data = []
+    for doc in docs:
+        data.append(
+            {
+                "Doc ID": doc["doc_id"],
+                "Filename": doc["filename"],
+                "Total Chunks": doc["total_chunks"],
+                "Pages Indexed": doc["page_count"],
+            }
+        )
+    return pd.DataFrame(data)
+
+
+def handle_document_upload(files: list[Any]) -> tuple[str, pd.DataFrame]:
+    """Handle multi-document upload, parsing, chunking, and vector indexing."""
+    if not files:
+        return "⚠️ No files were selected.", get_documents_dataframe()
+
+    indexed_count = 0
+    total_chunks_added = 0
+    messages: list[str] = []
+
+    config.docs_dir.mkdir(parents=True, exist_ok=True)
+
+    for file_obj in files:
+        try:
+            file_path = Path(file_obj.name if hasattr(file_obj, "name") else file_obj)
+            parsed_doc = DocumentLoader.load_document(file_path)
+            chunks = chunker.chunk_document(parsed_doc)
+
+            if chunks:
+                vector_store.add_chunks(chunks)
+                indexed_count += 1
+                total_chunks_added += len(chunks)
+                messages.append(
+                    f"✅ **{file_path.name}**: Indexed {len(chunks)} chunks ({parsed_doc.total_pages} pages)."
+                )
+            else:
+                messages.append(f"⚠️ **{file_path.name}**: No text extracted.")
+        except Exception as exc:
+            logger.error("Upload processing failed: %s", exc)
+            messages.append(f"❌ **{getattr(file_obj, 'name', 'file')}**: {exc}")
+
+    status_msg = (
+        f"**Uploaded & Indexed {indexed_count} file(s) ({total_chunks_added} chunks total):**\n\n"
+        + "\n".join(messages)
+    )
+    return status_msg, get_documents_dataframe()
+
+
+def handle_clear_library() -> tuple[str, pd.DataFrame]:
+    """Clear all indexed documents and vector index."""
+    vector_store.clear()
+    return "🗑️ Document library and vector index cleared successfully.", get_documents_dataframe()
+
+
+def handle_chat_message(
+    user_query: str,
+    chat_history: list[dict[str, str]],
+    top_k: int,
+    min_score: float,
+) -> tuple[list[dict[str, str]], str, str]:
+    """Execute Agentic RAG and update chat dialogue, reasoning trace, and citations."""
+    if not user_query.strip():
+        return chat_history, "", ""
+
+    # Temporary configuration override for user session
+    config.top_k = int(top_k)
+    config.min_relevance_score = float(min_score)
+
+    # Convert chat history for pipeline
+    pipeline_history = [
+        {"role": msg["role"], "content": msg["content"]} for msg in chat_history
     ]
-    length_options = ["short", "medium", "long"]
-    style_options = ["normal", "formal", "casual", "enthusiastic", "serious", "humorous", "gen-z", "technical"]
-    
-    with gr.Blocks(title="Local-NotebookLM") as app:
-        gr.Markdown("# 🎙️ Local-NotebookLM: PDF to Audio Converter")
-        
+
+    try:
+        response = rag_pipeline.run(
+            query=user_query,
+            chat_history=pipeline_history,
+        )
+
+        chat_history.append({"role": "user", "content": user_query})
+        chat_history.append({"role": "assistant", "content": response.answer})
+
+        citations_md = format_citations_markdown(response.citations)
+        reasoning_md = format_reasoning_trace(
+            response.reasoning_steps, response.cot_thinking
+        )
+
+        return chat_history, citations_md, reasoning_md
+    except Exception as exc:
+        logger.error("Chat error: %s", exc)
+        chat_history.append({"role": "user", "content": user_query})
+        chat_history.append(
+            {
+                "role": "assistant",
+                "content": f"⚠️ An error occurred while processing your query: {exc}",
+            }
+        )
+        return chat_history, "", f"❌ Error: {exc}"
+
+
+def build_gradio_ui() -> gr.Blocks:
+    """Build modern Gradio interface for Local Agentic RAG."""
+    custom_css = """
+    .gradio-container { font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif; }
+    .status-badge { padding: 4px 10px; border-radius: 6px; background: #e0f2fe; color: #0369a1; font-weight: 600; font-size: 0.9em; }
+    """
+
+    with gr.Blocks(title="Local Agentic RAG", css=custom_css) as app:
+        gr.Markdown(
+            """
+            # 🚀 Local Agentic RAG (Document-Centric)
+            **Fully Offline Intelligent Document Assistant** powered by `Qwen3.8-2B-Q8_0.gguf`, CUDA GPU acceleration, multi-hop retrieval, self-correction, and grounded source citations.
+            """
+        )
+
         with gr.Row():
             with gr.Column(scale=1):
-                pdf_file = gr.File(label="Upload PDF", file_types=[".pdf"])
-                format_type = gr.Dropdown(choices=format_options, label="Select Format", value=format_options[0])
-                length = gr.Dropdown(choices=length_options, label="Select Length", value=length_options[0])
-                style = gr.Dropdown(choices=style_options, label="Select Style", value=style_options[0])
-                language = gr.Dropdown(
-                    choices=["english", "german", "french", "spanish", "italian", "portuguese"],
-                    label="Select Language",
-                    value="english"
+                gr.Markdown("### 📂 Document Ingestion & Knowledge Base")
+                file_uploader = gr.File(
+                    label="Upload Documents (PDF, Markdown, TXT, DOCX)",
+                    file_count="multiple",
+                    file_types=[".pdf", ".md", ".txt", ".docx"],
                 )
-                num_speakers = gr.Number(label="Number of Speakers", value=2, precision=0)
-                custom_preferences = gr.Textbox(
-                    label="Custom Preferences (Optional)",
-                    placeholder="Focus on key points, provide examples, etc."
+                with gr.Row():
+                    upload_btn = gr.Button("📥 Index Documents", variant="primary")
+                    clear_btn = gr.Button("🗑️ Clear Library", variant="stop")
+
+                upload_status = gr.Markdown("Ready to ingest documents.")
+                docs_table = gr.Dataframe(
+                    value=get_documents_dataframe(),
+                    label="Indexed Documents Library",
+                    interactive=False,
+                    wrap=True,
                 )
-                output_dir = gr.Textbox(
-                    label="Output Directory", 
-                    value="./local_notebooklm/web_ui/output",
-                    placeholder="Enter the path where output files will be saved"
+
+                gr.Markdown("### ⚙️ Engine Parameters")
+                top_k_slider = gr.Slider(
+                    minimum=1,
+                    maximum=10,
+                    value=config.top_k,
+                    step=1,
+                    label="Top-K Chunks per Subquery",
                 )
-                generate_button = gr.Button("Generate Audio")
-            
+                min_score_slider = gr.Slider(
+                    minimum=0.0,
+                    maximum=1.0,
+                    value=config.min_relevance_score,
+                    step=0.05,
+                    label="Min Relevance Threshold (Grading)",
+                )
+
             with gr.Column(scale=2):
-                result_message = gr.Textbox(label="Status")
-                audio_output = gr.Audio(label="Generated Audio", type="filepath")
-        
-        gr.Markdown("---")
-        gr.Markdown("Local-NotebookLM by Gökdeniz Gülmez")
-        gr.Markdown("[GitHub Repository](https://github.com/Goekdeniz-Guelmez/Local-NotebookLM)")
-        
-        generate_button.click(
-            fn=process_audio,
-            inputs=[pdf_file, format_type, length, style, language, num_speakers, custom_preferences, output_dir],
-            outputs=[result_message, audio_output]
+                gr.Markdown("### 💬 Agentic RAG Chat")
+                chatbot = gr.Chatbot(
+                    label="Conversation",
+                    height=520,
+                    type="messages",
+                    show_copy_button=True,
+                )
+
+                with gr.Row():
+                    query_input = gr.Textbox(
+                        label="Ask a question about your documents...",
+                        placeholder="e.g. Summarize the key findings, or compare methodology in Section 2 vs Section 4",
+                        lines=2,
+                        scale=5,
+                    )
+                    send_btn = gr.Button("🚀 Submit", variant="primary", scale=1)
+
+                with gr.Accordion("🔍 Agent Reasoning & Verification Trace", open=True):
+                    reasoning_display = gr.Markdown(
+                        "*Submit a query to inspect the agent's routing, decomposition, retrieval passes, and grading.*"
+                    )
+
+                with gr.Accordion("📚 Grounded Source Citations", open=True):
+                    citations_display = gr.Markdown(
+                        "*Source citations with exact page numbers and quotes will appear here.*"
+                    )
+
+        # Event Bindings
+        upload_btn.click(
+            fn=handle_document_upload,
+            inputs=[file_uploader],
+            outputs=[upload_status, docs_table],
         )
+
+        clear_btn.click(
+            fn=handle_clear_library,
+            inputs=[],
+            outputs=[upload_status, docs_table],
+        )
+
+        send_btn.click(
+            fn=handle_chat_message,
+            inputs=[query_input, chatbot, top_k_slider, min_score_slider],
+            outputs=[chatbot, citations_display, reasoning_display],
+        ).then(lambda: "", outputs=[query_input])
+
+        query_input.submit(
+            fn=handle_chat_message,
+            inputs=[query_input, chatbot, top_k_slider, min_score_slider],
+            outputs=[chatbot, citations_display, reasoning_display],
+        ).then(lambda: "", outputs=[query_input])
 
     return app
 
-def run_gradio_ui(share=False, port=None):
-    app = create_gradio_ui()
-    app.launch(share=share, server_port=port)
 
-def parse_arguments():
-    parser = argparse.ArgumentParser(description="Run Local-NotebookLM web UI")
-    parser.add_argument("--share", action="store_true", help="Create a shareable link")
-    parser.add_argument("--port", type=int, default=None, help="Port to run the interface on")
-    
-    return parser.parse_args()
+def main() -> None:
+    """Launch the Gradio Web application."""
+    parser = argparse.ArgumentParser(description="Run Local Agentic RAG Web UI")
+    parser.add_argument("--port", type=int, default=7860, help="Server port")
+    parser.add_argument("--share", action="store_true", help="Create public share link")
+    args = parser.parse_args()
 
-def main():
-    args = parse_arguments()
-    run_gradio_ui(share=args.share, port=args.port)
+    app = build_gradio_ui()
+    app.launch(server_port=args.port, share=args.share)
 
-if __name__ == "__main__" or __name__ == "local_notebooklm.web_ui":
+
+if __name__ == "__main__":
     main()

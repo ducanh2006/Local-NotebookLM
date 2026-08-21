@@ -1,253 +1,273 @@
-from fastapi import FastAPI, File, UploadFile, Form, HTTPException, BackgroundTasks
-from fastapi.responses import FileResponse
-from enum import Enum
-from typing import Optional
-import tempfile
-import os
+"""FastAPI backend server for Local Agentic Document RAG."""
+
+from __future__ import annotations
+
+import logging
 import shutil
-from pydantic import BaseModel
 import uuid
-from threading import Lock
+from pathlib import Path
+from typing import Any, Optional
+from fastapi import FastAPI, File, HTTPException, UploadFile, status
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
 
-# Import the new audio generator
-from .processor import generate_audio
+from local_notebooklm.agent import (
+    AgenticRAGPipeline,
+    AgenticRAGResponse,
+    Citation,
+    QueryRoute,
+    ReasoningStep,
+)
+from local_notebooklm.chunking import RecursiveChunker
+from local_notebooklm.config import config
+from local_notebooklm.document_loader import DocumentLoader
+from local_notebooklm.vector_store import VectorStore
 
-# Create FastAPI app
+logging.basicConfig(
+    level=logging.INFO,
+    format="[%(asctime)s] [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("local_notebooklm.server")
+
+# Initialize FastAPI application
 app = FastAPI(
-    title="Audio Generator API",
-    description="API for generating audios from PDF documents",
-    version="2.0.0"
+    title="Local Agentic RAG API",
+    description="Offline Agentic Document RAG powered by Qwen GGUF & CUDA",
+    version="0.2.0",
 )
 
-# Define enums for the choices matching generate_audio options
-class FormatType(str, Enum):
-    podcast = "podcast"
-    narration = "narration"
-    interview = "interview"
-    panel_discussion = "panel-discussion"
-    summary = "summary"
-    article = "article"
-    lecture = "lecture"
-    q_and_a = "q-and-a"
-    tutorial = "tutorial"
-    debate = "debate"
-    meeting = "meeting"
-    analysis = "analysis"
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
-class ContentLength(str, Enum):
-    short = "short"
-    medium = "medium"
-    long = "long"
+# Pipelines and components
+vector_store = VectorStore.get_instance()
+chunker = RecursiveChunker()
+rag_pipeline = AgenticRAGPipeline(vector_store=vector_store)
 
-class ContentStyle(str, Enum):
-    normal = "normal"
-    formal = "formal"
-    casual = "casual"
-    enthusiastic = "enthusiastic"
-    serious = "serious"
-    humorous = "humorous"
-    gen_z = "gen-z"
-    technical = "technical"
 
-# Response models
-class AudioResponse(BaseModel):
-    job_id: str
-    status: str
+# Pydantic Request/Response Models
+class DocumentUploadResponse(BaseModel):
+    """Response returned upon successful document upload and indexing."""
+
+    doc_id: str
+    filename: str
+    file_type: str
+    total_pages: int
+    total_chunks: int
     message: str
 
-class AudioStatusResponse(BaseModel):
-    job_id: str
+
+class DocumentInfo(BaseModel):
+    """Metadata for an indexed document."""
+
+    doc_id: str
+    filename: str
+    total_chunks: int
+    page_count: int
+
+
+class DocumentListResponse(BaseModel):
+    """List of all currently indexed documents."""
+
+    documents: list[DocumentInfo]
+    total_documents: int
+
+
+class QueryRequest(BaseModel):
+    """Payload for submitting a query to the Agentic RAG engine."""
+
+    query: str = Field(min_length=1, description="User query or question.")
+    chat_history: Optional[list[dict[str, str]]] = Field(
+        default=None, description="Previous conversation turns."
+    )
+    doc_id_filter: Optional[str] = Field(
+        default=None, description="Optional document ID to restrict search."
+    )
+
+
+class HealthResponse(BaseModel):
+    """System health and hardware status."""
+
     status: str
-    result: Optional[dict] = None
-    audio_url: Optional[str] = None
-
-# Dictionary to store job statuses
-job_status = {}
-job_status_lock = Lock()
-
-
-def set_job_status(job_id: str, data: dict) -> None:
-    with job_status_lock:
-        job_status[job_id] = data
+    model: str
+    gpu_layers: int
+    context_window: int
+    indexed_documents: int
+    total_chunks: int
 
 
-def get_job_info(job_id: str) -> Optional[dict]:
-    with job_status_lock:
-        return job_status.get(job_id)
-
-# Function to process audio in background using generate_audio
-def process_audio(
-    job_id: str,
-    pdf_path: str,
-    config_path: Optional[str] = None,
-    format_type: FormatType = FormatType.summary,
-    length: ContentLength = ContentLength.medium,
-    style: ContentStyle = ContentStyle.normal,
-    preference: Optional[str] = None,
-    output_dir: str = "./output"
-):
-    job_output_dir = os.path.join(output_dir, job_id)
-    try:
-        audio_path = generate_audio(
-            pdf_path=pdf_path,
-            output_dir=job_output_dir,
-            format_type=format_type.value,
-            length=length.value,
-            style=style.value,
-            custom_preferences=preference,
-        )
-
-        if not os.path.exists(audio_path):
-            raise FileNotFoundError(f"Audio file was reported but not found at '{audio_path}'")
-
-        set_job_status(
-            job_id,
-            {
-                "status": "completed",
-                "result": {"audio_path": audio_path},
-                "audio_path": audio_path,
-                "audio_url": f"/download-audio/{job_id}",
-            },
-        )
-            
-    except Exception as e:
-        set_job_status(job_id, {"status": "failed", "error": str(e)})
-    
-    # Clean up the temporary files
-    try:
-        # Clean up input files
-        if os.path.exists(pdf_path):
-            os.remove(pdf_path)
-        if config_path and os.path.exists(config_path):
-            os.remove(config_path)
-            
-    except Exception as e:
-        print(f"Error cleaning up: {str(e)}")
-
-@app.post("/generate-audio/", response_model=AudioResponse)
-async def generate_audio_endpoint(
-    background_tasks: BackgroundTasks,
-    pdf_file: UploadFile = File(...),
-    config_file: Optional[UploadFile] = None,
-    format_type: FormatType = Form(FormatType.summary),
-    length: ContentLength = Form(ContentLength.medium),
-    style: ContentStyle = Form(ContentStyle.normal),
-    preference: Optional[str] = Form(None),
-    output_dir: str = Form("./output")
-):
-    # Generate a unique job ID
-    job_id = str(uuid.uuid4())
-    
-    # Create temp directory if it doesn't exist
-    temp_dir = tempfile.gettempdir()
-    os.makedirs(temp_dir, exist_ok=True)
-    
-    # Save the uploaded PDF to a temporary file
-    pdf_path = os.path.join(temp_dir, f"{job_id}_{pdf_file.filename}")
-    with open(pdf_path, "wb") as buffer:
-        shutil.copyfileobj(pdf_file.file, buffer)
-    
-    # Save the config file if provided
-    config_path = None
-    if config_file:
-        config_path = os.path.join(temp_dir, f"{job_id}_{config_file.filename}")
-        with open(config_path, "wb") as buffer:
-            shutil.copyfileobj(config_file.file, buffer)
-    
-    # Create output directory if it doesn't exist
-    os.makedirs(output_dir, exist_ok=True)
-    
-    # Update job status
-    set_job_status(job_id, {"status": "processing"})
-    
-    # Add the task to background tasks
-    background_tasks.add_task(
-        process_audio,
-        job_id=job_id,
-        pdf_path=pdf_path,
-        config_path=config_path,
-        format_type=format_type,
-        length=length,
-        style=style,
-        preference=preference,
-        output_dir=output_dir
-    )
-    
-    return AudioResponse(
-        job_id=job_id,
-        status="processing",
-        message="Your audio generation job has been started"
+@app.get("/health", response_model=HealthResponse)
+async def health_check() -> HealthResponse:
+    """Check API health and status of local model and vector store."""
+    docs = vector_store.list_documents()
+    return HealthResponse(
+        status="healthy",
+        model=config.model_path.name,
+        gpu_layers=config.n_gpu_layers,
+        context_window=config.n_ctx,
+        indexed_documents=len(docs),
+        total_chunks=len(vector_store.chunks),
     )
 
-@app.get("/job-status/{job_id}", response_model=AudioStatusResponse)
-async def get_job_status(job_id: str):
-    job_info = get_job_info(job_id)
-    if job_info is None:
-        raise HTTPException(status_code=404, detail="Job not found")
-    
-    return AudioStatusResponse(
-        job_id=job_id,
-        status=job_info["status"],
-        result=job_info.get("result"),
-        audio_url=job_info.get("audio_url")
-    )
 
-@app.get("/download-audio/{job_id}")
-async def download_audio(job_id: str, background_tasks: BackgroundTasks):
-    job_info = get_job_info(job_id)
-    if job_info is None:
-        raise HTTPException(status_code=404, detail="Job not found")
-    
-    if job_info["status"] != "completed":
-        raise HTTPException(status_code=400, detail="Job is not completed yet")
-    
-    if "audio_path" not in job_info:
-        raise HTTPException(status_code=404, detail="Audio file not found")
-    
-    audio_path = job_info["audio_path"]
-    
-    if not os.path.exists(audio_path):
-        raise HTTPException(status_code=404, detail="Audio file not found on server")
-    
-    # Schedule file deletion after response is sent
-    def delete_file_after_download():
-        try:
-            # Wait a bit to ensure file is fully sent
-            import time
-            time.sleep(60)  # Give 60 seconds buffer
-            if os.path.exists(audio_path):
-                os.remove(audio_path)
-        except Exception as e:
-            print(f"Error deleting file: {str(e)}")
-    
-    # Add deletion task to background tasks
-    background_tasks.add_task(delete_file_after_download)
-    
-    return FileResponse(
-        path=audio_path, 
-        filename=f"audio_{job_id}.wav", 
-        media_type="audio/wav"
-    )
-
-# Health check endpoint
-@app.get("/health")
-async def health_check():
-    return {"status": "healthy"}
-
-# Root endpoint with API information
 @app.get("/")
-async def root():
+async def root_info() -> dict[str, Any]:
+    """Root endpoint detailing available API operations."""
     return {
-        "api": "Audio Generator",
-        "version": "2.0.0",
+        "name": "Local Agentic RAG API",
+        "version": "0.2.0",
+        "description": "Fully offline Agentic RAG with Qwen GGUF & GPU acceleration",
         "endpoints": [
-            {"path": "/generate-audio/", "method": "POST", "description": "Generate audio from PDF"},
-            {"path": "/job-status/{job_id}", "method": "GET", "description": "Check status of a job"},
-            {"path": "/download-audio/{job_id}", "method": "GET", "description": "Download the generated audio file"},
-            {"path": "/health", "method": "GET", "description": "API health check"}
-        ]
+            {"path": "/health", "method": "GET", "desc": "Health & GPU status"},
+            {"path": "/api/documents/upload", "method": "POST", "desc": "Upload & Index file"},
+            {"path": "/api/documents", "method": "GET", "desc": "List indexed files"},
+            {"path": "/api/documents/{doc_id}", "method": "DELETE", "desc": "Delete document"},
+            {"path": "/api/query", "method": "POST", "desc": "Execute Agentic RAG query"},
+            {"path": "/api/vector_store/clear", "method": "POST", "desc": "Clear all indices"},
+        ],
     }
+
+
+@app.post("/api/documents/upload", response_model=DocumentUploadResponse)
+async def upload_document(file: UploadFile = File(...)) -> DocumentUploadResponse:
+    """Upload and index a document (PDF, TXT, MD, DOCX)."""
+    if not file.filename:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded file must have a valid filename.",
+        )
+
+    doc_id = str(uuid.uuid4())[:8]
+    config.docs_dir.mkdir(parents=True, exist_ok=True)
+    saved_path = config.docs_dir / f"{doc_id}_{file.filename}"
+
+    # Save uploaded file
+    try:
+        with open(saved_path, "wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+    except Exception as exc:
+        logger.error("Failed to save uploaded file: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to save file: {exc}",
+        ) from exc
+
+    # Parse and chunk document
+    try:
+        parsed_doc = DocumentLoader.load_document(saved_path, doc_id=doc_id)
+        chunks = chunker.chunk_document(parsed_doc)
+
+        if not chunks:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Document contained no extractable text content.",
+            )
+
+        # Index in vector store
+        vector_store.add_chunks(chunks)
+
+        logger.info(
+            "Indexed document %s (%s) with %d chunks.",
+            file.filename,
+            doc_id,
+            len(chunks),
+        )
+
+        return DocumentUploadResponse(
+            doc_id=doc_id,
+            filename=file.filename,
+            file_type=parsed_doc.file_type,
+            total_pages=parsed_doc.total_pages,
+            total_chunks=len(chunks),
+            message="Document successfully uploaded, chunked, and indexed.",
+        )
+    except Exception as exc:
+        logger.error("Error processing document %s: %s", file.filename, exc)
+        # Clean up file on failure
+        if saved_path.exists():
+            saved_path.unlink()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Document processing failed: {exc}",
+        ) from exc
+
+
+@app.get("/api/documents", response_model=DocumentListResponse)
+async def list_documents() -> DocumentListResponse:
+    """List all indexed documents in the local vector store."""
+    docs = vector_store.list_documents()
+    items = [DocumentInfo(**doc) for doc in docs]
+    return DocumentListResponse(documents=items, total_documents=len(items))
+
+
+@app.delete("/api/documents/{doc_id}")
+async def delete_document(doc_id: str) -> dict[str, Any]:
+    """Delete a document and all its indexed chunks."""
+    deleted_count = vector_store.delete_document(doc_id)
+    if deleted_count == 0:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Document with ID '{doc_id}' not found in index.",
+        )
+
+    # Clean up corresponding file on disk
+    for f in config.docs_dir.glob(f"{doc_id}_*"):
+        try:
+            f.unlink()
+        except Exception as exc:
+            logger.warning("Could not delete file %s: %s", f, exc)
+
+    return {
+        "status": "success",
+        "doc_id": doc_id,
+        "deleted_chunks": deleted_count,
+        "message": f"Document {doc_id} and its {deleted_count} chunks were removed.",
+    }
+
+
+@app.post("/api/vector_store/clear")
+async def clear_all_documents() -> dict[str, str]:
+    """Clear all documents from the vector store and delete storage files."""
+    vector_store.clear()
+    for f in config.docs_dir.glob("*"):
+        if f.is_file():
+            try:
+                f.unlink()
+            except Exception:
+                pass
+    return {"status": "success", "message": "Vector store and document library cleared."}
+
+
+@app.post("/api/query", response_model=AgenticRAGResponse)
+async def run_query(request: QueryRequest) -> AgenticRAGResponse:
+    """Execute full Agentic RAG reasoning and retrieval pipeline for a query."""
+    try:
+        response = rag_pipeline.run(
+            query=request.query,
+            chat_history=request.chat_history,
+            doc_id_filter=request.doc_id_filter,
+        )
+        return response
+    except Exception as exc:
+        logger.error("Error executing Agentic RAG query: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Agentic RAG pipeline execution failed: {exc}",
+        ) from exc
+
+
+@app.post("/api/chat", response_model=AgenticRAGResponse)
+async def chat_endpoint(request: QueryRequest) -> AgenticRAGResponse:
+    """Chat endpoint supporting multi-turn conversation with Agentic RAG."""
+    return await run_query(request)
+
 
 if __name__ == "__main__":
     import uvicorn
+
     uvicorn.run(app, host="0.0.0.0", port=8000)
