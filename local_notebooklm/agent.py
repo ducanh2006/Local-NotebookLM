@@ -110,11 +110,30 @@ class AgenticRAGPipeline:
 
         if any(
             w in lower_q
-            for w in ["summarize", "summary", "overview of all", "tldr", "synopsis"]
+            for w in [
+                "summarize",
+                "summary",
+                "overview",
+                "tldr",
+                "synopsis",
+                "how many",
+                "how much",
+                "count",
+                "number of",
+                "list all",
+                "all questions",
+                "all chapters",
+                "table of content",
+                "table of contents",
+                "mục lục",
+                "bao nhiêu",
+                "tổng số",
+                "danh sách",
+            ]
         ):
             return (
                 QueryRoute.SUMMARIZATION,
-                "Document summarization intent identified.",
+                "Document structure, counting, or summarization intent identified.",
                 "",
             )
 
@@ -209,11 +228,24 @@ Respond strictly in valid JSON format:
     def retrieve_chunks(
         self,
         queries: list[str],
-        top_k_per_query: int = 3,
+        top_k_per_query: int = 4,
         doc_id_filter: Optional[str] = None,
+        include_overview: bool = False,
     ) -> list[DocumentChunk]:
         """Retrieve candidate chunks for queries and deduplicate."""
         chunk_map: dict[str, DocumentChunk] = {}
+
+        # If overview/summarization is requested, always include initial TOC/page 1-2 chunks
+        if include_overview and self.vector_store.chunks:
+            for c in self.vector_store.chunks:
+                if doc_id_filter and c.doc_id != doc_id_filter:
+                    continue
+                # Pick introductory / TOC chunks from beginning of document
+                if (c.page_number and c.page_number <= 2) or ("c000" in c.chunk_id):
+                    chunk_map[c.chunk_id] = c.model_copy(deep=True)
+                    chunk_map[c.chunk_id].score = max(chunk_map[c.chunk_id].score, 0.2)
+                if len(chunk_map) >= 8:
+                    break
 
         for q in queries:
             results = self.vector_store.search(
@@ -230,7 +262,8 @@ Respond strictly in valid JSON format:
         sorted_chunks = sorted(
             chunk_map.values(), key=lambda c: c.score, reverse=True
         )
-        return sorted_chunks[: config.top_k * 2]
+        max_limit = (config.top_k * 3) if include_overview else (config.top_k * 2)
+        return sorted_chunks[:max_limit]
 
     def grade_documents(
         self,
@@ -270,15 +303,15 @@ Respond strictly in valid JSON format:
                     }
                 )
 
-        # Graceful fallback: If no chunks met strict threshold but candidate chunks exist (>0)
+        # Graceful fallback: If no chunks met strict threshold but candidate chunks exist
         if not graded_chunks and chunks:
-            top_candidates = [c for c in chunks if c.score > 0.0]
+            top_candidates = [c for c in chunks if c.score >= 0.0]
             if top_candidates:
                 top_candidates.sort(key=lambda c: c.score, reverse=True)
-                best_chunk = top_candidates[0]
-                graded_chunks.append(best_chunk)
+                # Keep top candidate chunks up to top_k * 2 so LLM is not starved of context
+                graded_chunks = top_candidates[: max(config.top_k, 6)]
                 all_thoughts.append(
-                    f"Selected top candidate chunk ({best_chunk.chunk_id}, score={best_chunk.score:.3f}) for context."
+                    f"Selected top {len(graded_chunks)} candidate chunks (max score={graded_chunks[0].score:.3f}) for context."
                 )
 
         return graded_chunks, evaluations, "\n".join(all_thoughts)
@@ -423,10 +456,18 @@ Provide a well-structured, comprehensive answer with precise source citations.""
                 )
             )
         elif route == QueryRoute.SUMMARIZATION:
+            queries = [
+                query,
+                "mục lục danh sách câu hỏi table of contents overview",
+                "tóm tắt danh mục các phần câu hỏi",
+            ]
             reasoning_steps.append(
                 ReasoningStep(
                     stage="2. Summarization Planning",
-                    details={"strategy": "Broad hierarchical retrieval across document"},
+                    details={
+                        "strategy": "Broad hierarchical retrieval & Table of Contents extraction",
+                        "overview_queries": queries,
+                    },
                 )
             )
 
@@ -434,12 +475,14 @@ Provide a well-structured, comprehensive answer with precise source citations.""
         retrieval_hop = 1
         graded_chunks: list[DocumentChunk] = []
         raw_chunks: list[DocumentChunk] = []
+        is_summary = (route == QueryRoute.SUMMARIZATION)
 
         while retrieval_hop <= config.max_retrieval_hops:
             raw_chunks = self.retrieve_chunks(
                 queries=queries,
-                top_k_per_query=config.top_k,
+                top_k_per_query=max(config.top_k, 6 if is_summary else config.top_k),
                 doc_id_filter=doc_id_filter,
+                include_overview=is_summary,
             )
 
             # Step 4: Document Grading & Reflection
