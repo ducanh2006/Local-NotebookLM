@@ -142,10 +142,10 @@ def handle_clear_library() -> tuple[str, pd.DataFrame]:
 
 def handle_chat_message(
     user_query: str,
-    chat_history: list[list[str | None]],
+    chat_history: list[Any],
     top_k: int,
     min_score: float,
-) -> tuple[list[list[str | None]], str, str]:
+) -> tuple[list[dict[str, str]], str, str]:
     """Execute Agentic RAG and update chat dialogue, reasoning trace, and citations."""
     if chat_history is None:
         chat_history = []
@@ -157,13 +157,28 @@ def handle_chat_message(
     config.top_k = int(top_k)
     config.min_relevance_score = float(min_score)
 
-    # Convert chat history for pipeline
+    # Convert chat history for pipeline (supports both Gradio 6 dicts and legacy tuples)
     pipeline_history: list[dict[str, str]] = []
-    for user_msg, bot_msg in chat_history:
-        if user_msg:
-            pipeline_history.append({"role": "user", "content": str(user_msg)})
-        if bot_msg:
-            pipeline_history.append({"role": "assistant", "content": str(bot_msg)})
+    converted_history: list[dict[str, str]] = []
+    for item in chat_history:
+        if isinstance(item, dict):
+            r = str(item.get("role", "user"))
+            c = str(item.get("content", ""))
+            pipeline_history.append({"role": r, "content": c})
+            converted_history.append({"role": r, "content": c})
+        elif hasattr(item, "role") and hasattr(item, "content"):
+            r = str(getattr(item, "role"))
+            c = str(getattr(item, "content"))
+            pipeline_history.append({"role": r, "content": c})
+            converted_history.append({"role": r, "content": c})
+        elif isinstance(item, (list, tuple)) and len(item) == 2:
+            u, b = item
+            if u:
+                pipeline_history.append({"role": "user", "content": str(u)})
+                converted_history.append({"role": "user", "content": str(u)})
+            if b:
+                pipeline_history.append({"role": "assistant", "content": str(b)})
+                converted_history.append({"role": "assistant", "content": str(b)})
 
     try:
         response = rag_pipeline.run(
@@ -171,20 +186,25 @@ def handle_chat_message(
             chat_history=pipeline_history,
         )
 
-        chat_history.append([user_query, response.answer])
+        converted_history.append({"role": "user", "content": user_query})
+        converted_history.append({"role": "assistant", "content": response.answer})
 
         citations_md = format_citations_markdown(response.citations)
         reasoning_md = format_reasoning_trace(
             response.reasoning_steps, response.cot_thinking
         )
 
-        return chat_history, citations_md, reasoning_md
+        return converted_history, citations_md, reasoning_md
     except Exception as exc:
         logger.error("Chat error: %s", exc)
-        chat_history.append(
-            [user_query, f"⚠️ An error occurred while processing your query: {exc}"]
+        converted_history.append({"role": "user", "content": user_query})
+        converted_history.append(
+            {
+                "role": "assistant",
+                "content": f"⚠️ An error occurred while processing your query: {exc}",
+            }
         )
-        return chat_history, "", f"❌ Error: {exc}"
+        return converted_history, "", f"❌ Error: {exc}"
 
 
 def build_gradio_ui() -> gr.Blocks:
@@ -194,7 +214,7 @@ def build_gradio_ui() -> gr.Blocks:
     .status-badge { padding: 4px 10px; border-radius: 6px; background: #e0f2fe; color: #0369a1; font-weight: 600; font-size: 0.9em; }
     """
 
-    with gr.Blocks(title="Local Agentic RAG", css=custom_css) as app:
+    with gr.Blocks(title="Local Agentic RAG") as app:
         gr.Markdown(
             """
             # 🚀 Local Agentic RAG (Document-Centric)
