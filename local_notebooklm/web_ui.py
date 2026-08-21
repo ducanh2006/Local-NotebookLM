@@ -142,11 +142,14 @@ def handle_clear_library() -> tuple[str, pd.DataFrame]:
 
 def handle_chat_message(
     user_query: str,
-    chat_history: list[dict[str, str]],
+    chat_history: list[list[str | None]],
     top_k: int,
     min_score: float,
-) -> tuple[list[dict[str, str]], str, str]:
+) -> tuple[list[list[str | None]], str, str]:
     """Execute Agentic RAG and update chat dialogue, reasoning trace, and citations."""
+    if chat_history is None:
+        chat_history = []
+
     if not user_query.strip():
         return chat_history, "", ""
 
@@ -155,9 +158,12 @@ def handle_chat_message(
     config.min_relevance_score = float(min_score)
 
     # Convert chat history for pipeline
-    pipeline_history = [
-        {"role": msg["role"], "content": msg["content"]} for msg in chat_history
-    ]
+    pipeline_history: list[dict[str, str]] = []
+    for user_msg, bot_msg in chat_history:
+        if user_msg:
+            pipeline_history.append({"role": "user", "content": str(user_msg)})
+        if bot_msg:
+            pipeline_history.append({"role": "assistant", "content": str(bot_msg)})
 
     try:
         response = rag_pipeline.run(
@@ -165,8 +171,7 @@ def handle_chat_message(
             chat_history=pipeline_history,
         )
 
-        chat_history.append({"role": "user", "content": user_query})
-        chat_history.append({"role": "assistant", "content": response.answer})
+        chat_history.append([user_query, response.answer])
 
         citations_md = format_citations_markdown(response.citations)
         reasoning_md = format_reasoning_trace(
@@ -176,12 +181,8 @@ def handle_chat_message(
         return chat_history, citations_md, reasoning_md
     except Exception as exc:
         logger.error("Chat error: %s", exc)
-        chat_history.append({"role": "user", "content": user_query})
         chat_history.append(
-            {
-                "role": "assistant",
-                "content": f"⚠️ An error occurred while processing your query: {exc}",
-            }
+            [user_query, f"⚠️ An error occurred while processing your query: {exc}"]
         )
         return chat_history, "", f"❌ Error: {exc}"
 
@@ -242,8 +243,6 @@ def build_gradio_ui() -> gr.Blocks:
                 chatbot = gr.Chatbot(
                     label="Conversation",
                     height=520,
-                    type="messages",
-                    show_copy_button=True,
                 )
 
                 with gr.Row():
