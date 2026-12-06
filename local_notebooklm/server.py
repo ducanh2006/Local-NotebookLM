@@ -34,7 +34,7 @@ logger = logging.getLogger("local_notebooklm.server")
 # Initialize FastAPI application
 app = FastAPI(
     title="Local Agentic RAG API",
-    description="Offline Agentic Document RAG powered by Qwen GGUF & CUDA",
+    description="Offline Agentic Document RAG powered by a local GGUF LLM & optional CUDA acceleration",
     version="0.2.0",
 )
 
@@ -123,7 +123,7 @@ async def root_info() -> dict[str, Any]:
     return {
         "name": "Local Agentic RAG API",
         "version": "0.2.0",
-        "description": "Fully offline Agentic RAG with Qwen GGUF & GPU acceleration",
+        "description": "Fully offline Agentic RAG with a local GGUF LLM & optional GPU acceleration",
         "endpoints": [
             {"path": "/health", "method": "GET", "desc": "Health & GPU status"},
             {"path": "/api/documents/upload", "method": "POST", "desc": "Upload & Index file"},
