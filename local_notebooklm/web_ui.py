@@ -321,9 +321,9 @@ def build_gradio_ui() -> gr.Blocks:
 
     with gr.Blocks(title="Local Agentic RAG") as app:
         gr.Markdown(
-            """
+            f"""
             # 🚀 Local Agentic RAG (Document-Centric)
-            **Fully Offline Intelligent Document Assistant** powered by `Qwen3.8-2B-Q8_0.gguf`, CUDA GPU acceleration, multi-hop retrieval, self-correction, and grounded source citations.
+            **Fully Offline Intelligent Document Assistant** powered by your local GGUF LLM (`{config.model_path.name}`), optional CUDA GPU acceleration, multi-hop retrieval, self-correction, and grounded source citations.
             """
         )
 
