@@ -1,4 +1,4 @@
-"""Integration test for local Qwen GGUF model execution with CUDA offload."""
+"""Integration test for local GGUF model execution with CUDA offload."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from local_notebooklm.llm import LocalLLM
     reason=f"Model file {config.model_path} not found.",
 )
 def test_local_llm_inference() -> None:
-    """Test that local Qwen GGUF model loads and generates response with CoT parsing."""
+    """Test that a local GGUF model loads and generates response with CoT parsing."""
     llm = LocalLLM.get_instance()
     response = llm.generate(
         prompt="Explain what a vector database is in one sentence.",

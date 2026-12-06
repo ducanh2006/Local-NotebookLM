@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 from fastapi.testclient import TestClient
+from local_notebooklm.config import config
 from local_notebooklm.server import app
 
 client = TestClient(app)
@@ -15,7 +16,7 @@ def test_health_endpoint() -> None:
     assert response.status_code == 200
     data = response.json()
     assert data["status"] == "healthy"
-    assert "Qwen" in data["model"]
+    assert data["model"] == config.model_path.name
 
 
 def test_root_endpoint() -> None:
