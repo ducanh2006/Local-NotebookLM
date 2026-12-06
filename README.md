@@ -134,6 +134,7 @@ docker run -e APP_MODE=api -p 8000:8000 local-agentic-rag
 | `DELETE`| `/api/documents/{doc_id}`| Delete document and remove from vector store |
 | `POST` | `/api/query` | Execute Agentic RAG query with reasoning trace |
 | `POST` | `/api/chat` | Multi-turn conversational chat turn |
+| `POST` | `/api/chat/stream` | **SSE streaming chat** (`event: stage\|token\|citation\|done`, `data: {json}`) |
 | `POST` | `/api/vector_store/clear`| Clear all indexed documents |
 
 ---
@@ -149,3 +150,14 @@ pytest tests/ -v
 ## 📄 License
 
 Apache-2.0 License.
+
+---
+
+## Qdrant Vector DB + SSE Streaming
+
+See **[docs/qdrant_and_streaming.md](docs/qdrant_and_streaming.md)**.
+
+- **Qdrant** vector backend (default, server `docker compose up -d qdrant` (`qdrant_mode="server"`, default) or embedded/offline `data/qdrant/`), hybrid dense + BM25 sparse with weighted RRF, local `VectorStore` fallback, `get_vector_store()` factory.
+- Migrate: `python scripts/migrate_to_qdrant.py --source-dir data/vector_store` (idempotent).
+- **SSE streaming**: `POST /api/chat/stream` (`text/event-stream`, `event: token\|stage\|citation\|done`, `data: {json}`); `AgenticRAGPipeline.stream_run(...)`; Gradio `handle_chat_message` generator with throttled partials.
+
