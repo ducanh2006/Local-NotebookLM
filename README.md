@@ -95,6 +95,3 @@ uvicorn local_notebooklm.server:app --host 0.0.0.0 --port 8000   # FastAPI -> /d
 ```bash
 pytest tests/ -v
 ```
-
-## License
-Apache-2.0. See `docs/` for details.
