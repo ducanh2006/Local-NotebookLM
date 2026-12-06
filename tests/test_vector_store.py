@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import tempfile
 from pathlib import Path
-from local_notebooklm.vector_store import DocumentChunk, VectorStore
+from local_notebooklm.config import config
+from local_notebooklm.vector_store import DocumentChunk, VectorStore, get_vector_store
 
 
 def test_vector_store_operations() -> None:
@@ -60,3 +61,30 @@ def test_vector_store_operations() -> None:
         vs_reloaded = VectorStore(storage_dir=storage_path)
         assert len(vs_reloaded.chunks) == 1
         assert vs_reloaded.chunks[0].doc_id == "doc2"
+
+
+def test_get_vector_store_local_backend(monkeypatch, tmp_path) -> None:
+    """Factory returns the local VectorStore when vector_backend='local'."""
+    monkeypatch.setattr(config, "vector_backend", "local")
+    preset = VectorStore(storage_dir=tmp_path)
+    monkeypatch.setattr(VectorStore, "_instance", preset)
+
+    store = get_vector_store()
+    assert store is preset
+
+
+def test_get_vector_store_qdrant_fallback(monkeypatch, tmp_path) -> None:
+    """Factory falls back to local VectorStore if Qdrant is unavailable."""
+    monkeypatch.setattr(config, "vector_backend", "qdrant")
+
+    import local_notebooklm.qdrant_store as qs
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("qdrant unavailable")
+
+    monkeypatch.setattr(qs.QdrantVectorStore, "get_instance", classmethod(_boom))
+    local = VectorStore(storage_dir=tmp_path)
+    monkeypatch.setattr(VectorStore, "_instance", local)
+
+    store = get_vector_store()
+    assert store is local
