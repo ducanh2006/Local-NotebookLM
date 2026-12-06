@@ -10,11 +10,15 @@ Following LangGraph Agentic RAG architecture:
 
 from __future__ import annotations
 
+import contextvars
+import dataclasses
 from enum import Enum
 import json
 import logging
+import queue
 import re
-from typing import Any, List, Literal, Optional, Sequence, TypedDict
+import threading
+from typing import Any, Generator, List, Literal, Optional, Sequence, TypedDict
 import uuid
 from pydantic import BaseModel, Field
 
@@ -33,9 +37,22 @@ from langgraph.prebuilt import ToolNode
 
 from local_notebooklm.config import config
 from local_notebooklm.llm import LocalLLM
-from local_notebooklm.vector_store import DocumentChunk, SearchResult, VectorStore
+from local_notebooklm.vector_store import (
+    DocumentChunk,
+    SearchResult,
+    VectorStore,
+    get_vector_store,
+)
 
 logger = logging.getLogger("local_notebooklm.agent")
+
+
+@dataclasses.dataclass
+class _StreamCtx:
+    """Per-run streaming context (isolated per thread via contextvars)."""
+
+    event_queue: "queue.Queue[tuple[str, Any]]"
+    stream_tokens: bool
 
 
 # Prompts defined strictly following LangGraph Agentic RAG specifications
@@ -134,6 +151,7 @@ class RAGState(TypedDict):
     rewrite_count: int
     graded_count: int
     retrieved_count: int
+    last_grade_relevant: bool
 
 
 class ChatLocalLLM(BaseChatModel):
@@ -252,11 +270,19 @@ class AgenticRAGPipeline:
     def __init__(
         self,
         llm: Optional[LocalLLM] = None,
-        vector_store: Optional[VectorStore] = None,
+        vector_store: Optional[Any] = None,
     ) -> None:
         self.llm = llm or LocalLLM.get_instance()
-        self.vector_store = vector_store or VectorStore.get_instance()
+        # Use the configured backend factory; keep local VectorStore as fallback.
+        self.vector_store = vector_store if vector_store is not None else get_vector_store()
         self.chat_model = ChatLocalLLM(llm=self.llm)
+        # Streaming coordination (used by stream_run); contextvars isolate concurrent runs.
+        self._stream_ctx_var: contextvars.ContextVar[Optional[_StreamCtx]] = (
+            contextvars.ContextVar("nl_stream_ctx", default=None)
+        )
+        self._doc_filter_var: contextvars.ContextVar[Optional[str]] = (
+            contextvars.ContextVar("nl_doc_filter", default=None)
+        )
         self.graph = self._build_graph()
 
     def _create_retriever_tool(self) -> Any:
@@ -269,6 +295,7 @@ class AgenticRAGPipeline:
             results = vector_store.search(
                 query=query,
                 top_k=max(config.top_k, 5),
+                doc_id_filter=self._doc_filter_var.get(),
             )
             if not results:
                 return "No matching document excerpts found for query."
@@ -342,7 +369,12 @@ class AgenticRAGPipeline:
 
         def retrieve_wrapper(state: RAGState) -> dict[str, Any]:
             """Execute tool node and capture citation metadata from results."""
-            tool_result = tool_node.invoke(state)
+            # Honor optional per-run document filter for retrieval.
+            filter_token = self._doc_filter_var.set(state.get("doc_id_filter"))
+            try:
+                tool_result = tool_node.invoke(state)
+            finally:
+                self._doc_filter_var.reset(filter_token)
             new_tool_messages = tool_result.get("messages", [])
 
             # Parse citations from tool output
@@ -390,10 +422,8 @@ class AgenticRAGPipeline:
                 "reasoning_steps": steps,
             }
 
-        # Conditional Edge 2: grade_documents
-        def grade_documents(
-            state: RAGState,
-        ) -> Literal["generate_answer", "rewrite_question"]:
+        # Node 3: grade_documents (relevance grading) + conditional routing
+        def grade_documents(state: RAGState) -> dict[str, Any]:
             """Determine whether the retrieved documents are relevant to the question."""
             question = state["query"]
             context = ""
@@ -404,11 +434,7 @@ class AgenticRAGPipeline:
             if not context:
                 context = str(state["messages"][-1].content)
 
-            # Prevent infinite rewrite loops (max 2 rewrites)
             rewrite_count = state.get("rewrite_count", 0)
-            if rewrite_count >= 2:
-                logger.info("Maximum rewrite attempts reached. Proceeding to answer.")
-                return "generate_answer"
 
             prompt = GRADE_PROMPT.format(question=question, context=context)
             resp = self.llm.generate(
@@ -439,7 +465,23 @@ class AgenticRAGPipeline:
                 )
             )
 
-            if is_relevant:
+            return {
+                "reasoning_steps": steps,
+                "cot_thoughts": thoughts,
+                "last_grade_relevant": is_relevant,
+            }
+
+        # Conditional Edge 2: route after grading
+        def route_after_grade(
+            state: RAGState,
+        ) -> Literal["generate_answer", "rewrite_question"]:
+            """Route to answer if relevant, else rewrite; cap rewrite loops."""
+            rewrite_count = state.get("rewrite_count", 0)
+            # Prevent infinite rewrite loops (max 2 rewrites)
+            if rewrite_count >= 2:
+                logger.info("Maximum rewrite attempts reached. Proceeding to answer.")
+                return "generate_answer"
+            if state.get("last_grade_relevant"):
                 return "generate_answer"
             return "rewrite_question"
 
@@ -493,18 +535,76 @@ class AgenticRAGPipeline:
                 context = str(state["messages"][-1].content)
 
             prompt = GENERATE_PROMPT.format(question=question, context=context)
-            resp = self.llm.generate(
-                prompt=prompt,
-                system_prompt="You are an expert document assistant. Ground your answer in context with citations.",
-                chat_history=state.get("chat_history"),
-                temperature=0.2,
-                max_tokens=1024,
+            system_prompt = "You are an expert document assistant. Ground your answer in context with citations."
+
+            # --- streaming path -------------------------------------------------
+            stream_ctx = self._stream_ctx_var.get()
+            event_queue = stream_ctx.event_queue if stream_ctx is not None else None
+            stream_tokens = bool(
+                stream_ctx is not None
+                and stream_ctx.stream_tokens
+                and event_queue is not None
+                and hasattr(self.llm, "stream_generate")
             )
+
+            # Emit the synthesis stage before any answer tokens so stage -> token ordering holds.
+            if event_queue is not None:
+                event_queue.put(
+                    (
+                        "stage",
+                        {
+                            "type": "stage",
+                            "stage": "4. Grounded Synthesis & Citations",
+                            "node": "generate_answer",
+                            "details": {
+                                "citations_included": len(state.get("citations", [])),
+                                "context_length": len(context),
+                            },
+                        },
+                    )
+                )
+
+            resp_thought = ""
+            resp_content = ""
+
+            if stream_tokens:
+                accumulated_raw = ""
+                prev_content = ""
+                for chunk in self.llm.stream_generate(  # type: ignore[attr-defined]
+                    prompt=prompt,
+                    system_prompt=system_prompt,
+                    chat_history=state.get("chat_history"),
+                    temperature=0.2,
+                    max_tokens=1024,
+                ):
+                    accumulated_raw = chunk.get("raw_text", accumulated_raw)
+                    content = chunk.get("content", "")
+                    # Emit incremental delta of the cleaned answer content.
+                    if content.startswith(prev_content) and len(content) > len(prev_content):
+                        delta = content[len(prev_content):]
+                        event_queue.put(("token", {"type": "token", "content": delta}))  # type: ignore[union-attr]
+                    prev_content = content
+                    resp_content = content
+                    resp_thought = chunk.get("thought", "")
+                # Authoritative parse of the full raw output.
+                parsed_thought, parsed_content = LocalLLM.parse_cot(accumulated_raw)
+                resp_thought = parsed_thought or resp_thought
+                resp_content = parsed_content or resp_content
+            else:
+                resp = self.llm.generate(
+                    prompt=prompt,
+                    system_prompt=system_prompt,
+                    chat_history=state.get("chat_history"),
+                    temperature=0.2,
+                    max_tokens=1024,
+                )
+                resp_thought = resp.thought or ""
+                resp_content = resp.content or ""
 
             steps = list(state.get("reasoning_steps", []))
             thoughts = list(state.get("cot_thoughts", []))
-            if resp.thought:
-                thoughts.append(f"[Synthesis Thought]\n{resp.thought}")
+            if resp_thought:
+                thoughts.append(f"[Synthesis Thought]\n{resp_thought}")
 
             steps.append(
                 ReasoningStep(
@@ -513,12 +613,12 @@ class AgenticRAGPipeline:
                         "citations_included": len(state.get("citations", [])),
                         "context_length": len(context),
                     },
-                    thought=resp.thought or None,
+                    thought=resp_thought or None,
                 )
             )
 
             return {
-                "messages": [AIMessage(content=resp.content)],
+                "messages": [AIMessage(content=resp_content)],
                 "graded_count": len(state.get("citations", [])),
                 "reasoning_steps": steps,
                 "cot_thoughts": thoughts,
@@ -528,6 +628,7 @@ class AgenticRAGPipeline:
         workflow = StateGraph(RAGState)
         workflow.add_node("generate_query_or_respond", generate_query_or_respond)
         workflow.add_node("retrieve", retrieve_wrapper)
+        workflow.add_node("grade_documents", grade_documents)
         workflow.add_node("rewrite_question", rewrite_question)
         workflow.add_node("generate_answer", generate_answer)
 
@@ -540,9 +641,10 @@ class AgenticRAGPipeline:
                 END: END,
             },
         )
+        workflow.add_edge("retrieve", "grade_documents")
         workflow.add_conditional_edges(
-            "retrieve",
-            grade_documents,
+            "grade_documents",
+            route_after_grade,
             {
                 "generate_answer": "generate_answer",
                 "rewrite_question": "rewrite_question",
@@ -553,14 +655,14 @@ class AgenticRAGPipeline:
 
         return workflow.compile()
 
-    def run(
+    # ------------------------------------------------------------------ shared
+    def _build_initial_state(
         self,
         query: str,
-        chat_history: Optional[list[dict[str, str]]] = None,
-        doc_id_filter: Optional[str] = None,
-    ) -> AgenticRAGResponse:
-        """Execute the official LangGraph Agentic RAG workflow."""
-        # Build initial messages
+        chat_history: Optional[list[dict[str, str]]],
+        doc_id_filter: Optional[str],
+    ) -> RAGState:
+        """Build the initial LangGraph state (messages + retrieval filters)."""
         initial_messages: list[BaseMessage] = []
         if chat_history:
             for turn in chat_history:
@@ -573,27 +675,25 @@ class AgenticRAGPipeline:
 
         initial_messages.append(HumanMessage(content=query))
 
-        initial_state: RAGState = {
-            "messages": initial_messages,
-            "query": query,
-            "chat_history": chat_history or [],
-            "doc_id_filter": doc_id_filter,
-            "citations": [],
-            "reasoning_steps": [],
-            "cot_thoughts": [],
-            "rewrite_count": 0,
-            "graded_count": 0,
-            "retrieved_count": 0,
-        }
+        return RAGState(
+            messages=initial_messages,
+            query=query,
+            chat_history=chat_history or [],
+            doc_id_filter=doc_id_filter,
+            citations=[],
+            reasoning_steps=[],
+            cot_thoughts=[],
+            rewrite_count=0,
+            graded_count=0,
+            retrieved_count=0,
+            last_grade_relevant=False,
+        )
 
-        # Execute LangGraph
-        result_state = self.graph.invoke(initial_state)
-
-        # Extract answer from the final message in state
+    def _build_response(self, query: str, result_state: dict[str, Any]) -> AgenticRAGResponse:
+        """Assemble an AgenticRAGResponse from a final LangGraph state."""
         final_message = result_state["messages"][-1]
         final_answer = str(final_message.content)
 
-        # Determine route
         route = (
             QueryRoute.RETRIEVAL_RAG
             if result_state.get("citations")
@@ -610,3 +710,147 @@ class AgenticRAGPipeline:
             retrieved_count=result_state.get("retrieved_count", 0),
             graded_count=result_state.get("graded_count", 0),
         )
+
+    def run(
+        self,
+        query: str,
+        chat_history: Optional[list[dict[str, str]]] = None,
+        doc_id_filter: Optional[str] = None,
+    ) -> AgenticRAGResponse:
+        """Execute the official LangGraph Agentic RAG workflow (blocking)."""
+        initial_state = self._build_initial_state(query, chat_history, doc_id_filter)
+
+        # Non-streaming execution (no streaming context set; retrieval reads state filter).
+        result_state = self.graph.invoke(initial_state)
+
+        return self._build_response(query, result_state)
+
+    # ---------------------------------------------------------------- streaming
+    def stream_run(
+        self,
+        query: str,
+        chat_history: Optional[list[dict[str, str]]] = None,
+        doc_id_filter: Optional[str] = None,
+        stream_tokens: bool = True,
+    ) -> Generator[dict[str, Any], None, None]:
+        """Stream the LangGraph run as an ordered event stream.
+
+        Uses ``self.graph.stream(initial_state, stream_mode="updates")`` and yields
+        ordered events::
+
+            {"type": "stage", "stage": ..., "node": ..., "details": ..., "thought": ...}
+            {"type": "token", "content": ...}            # answer tokens as produced
+            {"type": "citation", ...}                    # source citations
+            {"type": "done", "response": AgenticRAGResponse}
+            {"type": "error", "message": ...}            # on failure (terminal)
+
+        Ordering guarantee: stage events first, then answer tokens, then ``done``.
+        """
+        initial_state = self._build_initial_state(query, chat_history, doc_id_filter)
+
+        event_queue: "queue.Queue[tuple[str, Any]]" = queue.Queue()
+        stop_sentinel = ("__stop__", None)
+        holder: dict[str, Any] = {"state": None, "error": None}
+
+        stream_ctx = _StreamCtx(event_queue=event_queue, stream_tokens=stream_tokens)
+
+        def _merge(state: dict[str, Any], update: dict[str, Any]) -> None:
+            for _node, updates in update.items():
+                if not isinstance(updates, dict):
+                    continue
+                for key, value in updates.items():
+                    if key == "messages":
+                        state.setdefault("messages", []).extend(value)
+                    else:
+                        state[key] = value
+
+        def _runner() -> None:
+            ctx_token = self._stream_ctx_var.set(stream_ctx)
+            try:
+                state: dict[str, Any] = dict(initial_state)
+                state["messages"] = list(initial_state["messages"])
+                for update in self.graph.stream(initial_state, stream_mode="updates"):
+                    event_queue.put(("update", update))
+                    _merge(state, update)
+                holder["state"] = state
+                event_queue.put(("end", None))
+            except Exception as exc:  # noqa: BLE001
+                holder["error"] = exc
+                event_queue.put(("error", exc))
+            finally:
+                self._stream_ctx_var.reset(ctx_token)
+                event_queue.put(stop_sentinel)
+
+        worker = threading.Thread(target=_runner, daemon=True)
+        worker.start()
+
+        seen_steps = 0
+        seen_citations = 0
+        synthesis_stage = "4. Grounded Synthesis & Citations"
+        manual_stages: set[str] = set()
+
+        try:
+            while True:
+                kind, payload = event_queue.get()
+                if kind == "__stop__":
+                    break
+
+                if kind == "token":
+                    yield payload
+                    continue
+
+                if kind == "stage":
+                    # Manually emitted stage (e.g. synthesis before tokens).
+                    stage_name = payload.get("stage", "")
+                    manual_stages.add(stage_name)
+                    yield payload
+                    continue
+
+                if kind == "error":
+                    err = payload
+                    yield {"type": "error", "message": str(err)}
+                    continue
+
+                if kind == "update":
+                    # --- new reasoning steps -> stage events --------------------
+                    for _node_name, updates in payload.items():
+                        if not isinstance(updates, dict):
+                            continue
+
+                        node_name = _node_name
+
+                        steps = updates.get("reasoning_steps")
+                        if isinstance(steps, list):
+                            new_steps = steps[seen_steps:]
+                            seen_steps = len(steps)
+                            for step in new_steps:
+                                stage_name = step.stage
+                                # Skip synthesis step already emitted manually before tokens.
+                                if stage_name == synthesis_stage and stage_name in manual_stages:
+                                    continue
+                                yield {
+                                    "type": "stage",
+                                    "stage": stage_name,
+                                    "node": node_name,
+                                    "details": step.details,
+                                    "thought": step.thought,
+                                }
+
+                        citations = updates.get("citations")
+                        if isinstance(citations, list):
+                            new_citations = citations[seen_citations:]
+                            seen_citations = len(citations)
+                            for citation in new_citations:
+                                yield {"type": "citation", **citation.model_dump(mode="json")}
+
+            worker.join(timeout=1.0)
+        finally:
+            self._stream_ctx_var.set(None)
+
+        if holder["error"] is not None:
+            # Error already surfaced as an event; do not emit done.
+            return
+
+        final_state = holder["state"] or dict(initial_state)
+        response = self._build_response(query, final_state)
+        yield {"type": "done", "response": response}
