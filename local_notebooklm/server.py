@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import shutil
 import uuid
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 from fastapi import FastAPI, File, HTTPException, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from local_notebooklm.agent import (
@@ -21,7 +23,7 @@ from local_notebooklm.agent import (
 from local_notebooklm.chunking import RecursiveChunker
 from local_notebooklm.config import config
 from local_notebooklm.document_loader import DocumentLoader
-from local_notebooklm.vector_store import VectorStore
+from local_notebooklm.vector_store import get_vector_store
 
 logging.basicConfig(
     level=logging.INFO,
@@ -45,7 +47,7 @@ app.add_middleware(
 )
 
 # Pipelines and components
-vector_store = VectorStore.get_instance()
+vector_store = get_vector_store()
 chunker = RecursiveChunker()
 rag_pipeline = AgenticRAGPipeline(vector_store=vector_store)
 
@@ -128,6 +130,8 @@ async def root_info() -> dict[str, Any]:
             {"path": "/api/documents", "method": "GET", "desc": "List indexed files"},
             {"path": "/api/documents/{doc_id}", "method": "DELETE", "desc": "Delete document"},
             {"path": "/api/query", "method": "POST", "desc": "Execute Agentic RAG query"},
+            {"path": "/api/chat", "method": "POST", "desc": "Multi-turn chat"},
+            {"path": "/api/chat/stream", "method": "POST", "desc": "SSE streaming chat"},
             {"path": "/api/vector_store/clear", "method": "POST", "desc": "Clear all indices"},
         ],
     }
@@ -265,6 +269,53 @@ async def run_query(request: QueryRequest) -> AgenticRAGResponse:
 async def chat_endpoint(request: QueryRequest) -> AgenticRAGResponse:
     """Chat endpoint supporting multi-turn conversation with Agentic RAG."""
     return await run_query(request)
+
+
+def _jsonable(obj: Any) -> Any:
+    """Convert Pydantic models / nested structures into JSON-serializable data."""
+    if isinstance(obj, BaseModel):
+        return obj.model_dump(mode="json")
+    if isinstance(obj, dict):
+        return {k: _jsonable(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_jsonable(v) for v in obj]
+    if isinstance(obj, (str, int, float, bool)) or obj is None:
+        return obj
+    return str(obj)
+
+
+@app.post("/api/chat/stream")
+async def chat_stream(request: QueryRequest) -> StreamingResponse:
+    """SSE streaming chat endpoint.
+
+    Emits ordered Server-Sent Events: ``stage`` -> ``token`` -> ``citation`` -> ``done``.
+    Each SSE message is ``event: <type>`` + ``data: <json>``; format ``data: {json}\\n\\n``.
+    Existing ``/api/query`` and ``/api/chat`` remain unchanged for backward compatibility.
+    """
+
+    def event_stream() -> Iterator[str]:
+        try:
+            for event in rag_pipeline.stream_run(
+                query=request.query,
+                chat_history=request.chat_history,
+                doc_id_filter=request.doc_id_filter,
+            ):
+                event_type = str(event.get("type", "message"))
+                payload = _jsonable(event)
+                yield f"event: {event_type}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+        except Exception as exc:  # noqa: BLE001
+            logger.error("SSE streaming error: %s", exc)
+            yield f"event: error\ndata: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 if __name__ == "__main__":
