@@ -28,3 +28,4 @@ dist/
 
 # Models directory
 models/
+plan/*
