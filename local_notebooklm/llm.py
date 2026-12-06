@@ -87,7 +87,7 @@ class LocalLLM:
         system_prompt: Optional[str] = None,
         chat_history: Optional[list[dict[str, str]]] = None,
     ) -> str:
-        """Format chat messages according to Qwen ChatML template."""
+        """Format chat messages using a ChatML-style template (<|im_start|>/<|im_end|>)."""
         parts: list[str] = []
 
         sys_msg = system_prompt or (
