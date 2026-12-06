@@ -57,6 +57,29 @@ class SystemConfig(BaseModel):
         description="Directory where vector index is persisted.",
     )
 
+    # Vector backend selection: "qdrant" (default) or "local" (JSON + NumPy fallback)
+    vector_backend: str = Field(
+        default="qdrant",
+        description='Vector store backend: "qdrant" or "local".',
+    )
+    # Qdrant embedded mode runs locally with no server; "server" talks to a Qdrant service.
+    qdrant_mode: str = Field(
+        default="server",
+        description='Qdrant deployment mode: "embedded" or "server".',
+    )
+    qdrant_path: Path = Field(
+        default=Path("data/qdrant"),
+        description="Local directory for Qdrant embedded storage.",
+    )
+    qdrant_url: str = Field(
+        default="http://localhost:6333",
+        description="Qdrant server URL when qdrant_mode='server'.",
+    )
+    qdrant_collection: str = Field(
+        default="notebooklm_chunks",
+        description="Qdrant collection name for document chunks.",
+    )
+
     # Chunking and retrieval parameters
     chunk_size: int = Field(
         default=600,
@@ -88,6 +111,7 @@ class SystemConfig(BaseModel):
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.docs_dir.mkdir(parents=True, exist_ok=True)
         self.vector_db_dir.mkdir(parents=True, exist_ok=True)
+        self.qdrant_path.mkdir(parents=True, exist_ok=True)
 
 
 # Global default configuration instance
