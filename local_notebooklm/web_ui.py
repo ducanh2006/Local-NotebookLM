@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import argparse
 import logging
+import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Generator, Optional
 import gradio as gr
 import pandas as pd
 
@@ -13,14 +14,18 @@ from local_notebooklm.agent import AgenticRAGPipeline, Citation, ReasoningStep
 from local_notebooklm.chunking import RecursiveChunker
 from local_notebooklm.config import config
 from local_notebooklm.document_loader import DocumentLoader
-from local_notebooklm.vector_store import VectorStore
+from local_notebooklm.vector_store import get_vector_store
 
 logger = logging.getLogger("local_notebooklm.web_ui")
 
 # Global instances
-vector_store = VectorStore.get_instance()
+vector_store = get_vector_store()
 chunker = RecursiveChunker()
 rag_pipeline = AgenticRAGPipeline(vector_store=vector_store)
+
+# Streaming UI smoothness: throttle rerenders (~50ms) and batch every N tokens.
+STREAM_THROTTLE_SECONDS = 0.05
+STREAM_TOKEN_BATCH = 8
 
 
 def format_citations_markdown(citations: list[Citation]) -> str:
@@ -145,17 +150,17 @@ def handle_chat_message(
     chat_history: list[Any],
     top_k: int,
     min_score: float,
-) -> tuple[list[dict[str, str]], str, str]:
-    """Execute Agentic RAG and update chat dialogue, reasoning trace, and citations."""
+) -> Generator[tuple[list[dict[str, str]], str, str], None, None]:
+    """Execute Agentic RAG as a *streaming generator*.
+
+    Gradio renders generator functions over its own SSE channel. We yield
+    incremental ``(chatbot_partial, citations_partial, reasoning_partial)``
+    states as stage events arrive and answer tokens stream in, throttled to
+    ~50ms / N-token batches for smooth rendering. The final yield contains the
+    complete answer + citations + reasoning; no duplicate final message.
+    """
     if chat_history is None:
         chat_history = []
-
-    if not user_query.strip():
-        return chat_history, "", ""
-
-    # Temporary configuration override for user session
-    config.top_k = int(top_k)
-    config.min_relevance_score = float(min_score)
 
     # Convert chat history for pipeline (supports both Gradio 6 dicts and legacy tuples)
     pipeline_history: list[dict[str, str]] = []
@@ -180,31 +185,131 @@ def handle_chat_message(
                 pipeline_history.append({"role": "assistant", "content": str(b)})
                 converted_history.append({"role": "assistant", "content": str(b)})
 
+    if not user_query.strip():
+        yield converted_history, "", ""
+        return
+
+    # Temporary configuration override for user session
+    config.top_k = int(top_k)
+    config.min_relevance_score = float(min_score)
+
+    # Build the in-progress dialogue: user turn + streaming assistant placeholder.
+    converted_history.append({"role": "user", "content": user_query})
+    converted_history.append({"role": "assistant", "content": ""})
+    assistant_idx = len(converted_history) - 1
+
+    answer_parts: list[str] = []
+    reasoning_steps: list[ReasoningStep] = []
+    cot_thinking = ""
+    citations: list[Citation] = []
+
+    def current_citations_md() -> str:
+        return format_citations_markdown(citations)
+
+    def current_reasoning_md() -> str:
+        return format_reasoning_trace(reasoning_steps, cot_thinking)
+
+    # Emit an initial "thinking" state immediately.
+    yield converted_history, current_citations_md(), current_reasoning_md()
+
+    # Throttle bookkeeping
+    last_emit = time.monotonic()
+    tokens_since_emit = 0
+
+    def should_emit(force: bool = False) -> bool:
+        nonlocal last_emit, tokens_since_emit
+        if force:
+            last_emit = time.monotonic()
+            tokens_since_emit = 0
+            return True
+        now = time.monotonic()
+        if (
+            tokens_since_emit >= STREAM_TOKEN_BATCH
+            or (now - last_emit) >= STREAM_THROTTLE_SECONDS
+        ):
+            last_emit = now
+            tokens_since_emit = 0
+            return True
+        return False
+
     try:
-        response = rag_pipeline.run(
+        for event in rag_pipeline.stream_run(
             query=user_query,
             chat_history=pipeline_history,
+        ):
+            etype = event.get("type")
+
+            if etype == "stage":
+                step = ReasoningStep(
+                    stage=event.get("stage", ""),
+                    details=event.get("details") or {},
+                    thought=event.get("thought"),
+                )
+                reasoning_steps.append(step)
+                # Stages are infrequent; always emit so the reasoning trace fills in live.
+                yield (
+                    converted_history,
+                    current_citations_md(),
+                    current_reasoning_md(),
+                )
+
+            elif etype == "token":
+                answer_parts.append(event.get("content", ""))
+                converted_history[assistant_idx]["content"] = "".join(answer_parts)
+                tokens_since_emit += 1
+                if should_emit():
+                    yield (
+                        converted_history,
+                        current_citations_md(),
+                        current_reasoning_md(),
+                    )
+
+            elif etype == "citation":
+                citations.append(
+                    Citation(
+                        doc_id=event.get("doc_id", ""),
+                        filename=event.get("filename", ""),
+                        page_number=event.get("page_number"),
+                        section_title=event.get("section_title"),
+                        chunk_id=event.get("chunk_id", ""),
+                        excerpt=event.get("excerpt", ""),
+                        relevance_score=event.get("relevance_score", 0.0),
+                    )
+                )
+                # Citations update in parallel with the answer; always emit.
+                yield (
+                    converted_history,
+                    current_citations_md(),
+                    current_reasoning_md(),
+                )
+
+            elif etype == "done":
+                response = event.get("response")
+                if response is not None:
+                    converted_history[assistant_idx]["content"] = response.answer
+                    citations = list(response.citations)
+                    reasoning_steps = list(response.reasoning_steps)
+                    cot_thinking = response.cot_thinking
+                else:
+                    converted_history[assistant_idx]["content"] = "".join(answer_parts)
+
+            elif etype == "error":
+                converted_history[assistant_idx]["content"] = (
+                    f"⚠️ An error occurred while processing your query: {event.get('message', '')}"
+                )
+
+        # Final single emit (no duplicate final message).
+        yield (
+            converted_history,
+            current_citations_md(),
+            current_reasoning_md(),
         )
-
-        converted_history.append({"role": "user", "content": user_query})
-        converted_history.append({"role": "assistant", "content": response.answer})
-
-        citations_md = format_citations_markdown(response.citations)
-        reasoning_md = format_reasoning_trace(
-            response.reasoning_steps, response.cot_thinking
-        )
-
-        return converted_history, citations_md, reasoning_md
     except Exception as exc:
         logger.error("Chat error: %s", exc)
-        converted_history.append({"role": "user", "content": user_query})
-        converted_history.append(
-            {
-                "role": "assistant",
-                "content": f"⚠️ An error occurred while processing your query: {exc}",
-            }
+        converted_history[assistant_idx]["content"] = (
+            f"⚠️ An error occurred while processing your query: {exc}"
         )
-        return converted_history, "", f"❌ Error: {exc}"
+        yield converted_history, current_citations_md(), f"❌ Error: {exc}"
 
 
 def build_gradio_ui() -> gr.Blocks:
