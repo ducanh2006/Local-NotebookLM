@@ -270,3 +270,25 @@ class VectorStore:
         # Sort descending by combined score
         results.sort(key=lambda r: r.combined_score, reverse=True)
         return results[:k]
+
+
+def get_vector_store() -> Any:
+    """Factory returning the configured vector store backend.
+
+    Returns a :class:`QdrantVectorStore` when ``config.vector_backend == "qdrant"``,
+    otherwise the local :class:`VectorStore`. If Qdrant is unavailable for any
+    reason, falls back to the local store so nothing breaks.
+    """
+    backend = (config.vector_backend or "local").lower()
+    if backend == "qdrant":
+        try:
+            from local_notebooklm.qdrant_store import QdrantVectorStore
+
+            return QdrantVectorStore.get_instance()
+        except Exception as exc:  # pragma: no cover - defensive fallback
+            logger.warning(
+                "Qdrant backend unavailable (%s); falling back to local VectorStore.",
+                exc,
+            )
+            return VectorStore.get_instance()
+    return VectorStore.get_instance()
